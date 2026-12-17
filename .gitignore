@@ -224,5 +224,5 @@ __marimo__/
 .DS_Store
 .idea
 *.iml
-
+i
 markdownlint-cli2-codequality.json
