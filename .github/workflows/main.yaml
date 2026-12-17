@@ -56,14 +56,19 @@ jobs:
   sonarqube:
     runs-on: ubuntu-latest
     env:
+      SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
       SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Verify SonarCloud token
+      - name: Verify SonarQube configuration
         run: |
+          if [ -z "$SONAR_HOST_URL" ]; then
+            echo "::error::SONAR_HOST_URL is missing. Add it as a repository Actions variable."
+            exit 1
+          fi
           if [ -z "$SONAR_TOKEN" ]; then
             echo "::error::SONAR_TOKEN is missing. Add it as a repository Actions secret."
             exit 1
