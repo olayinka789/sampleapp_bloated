@@ -24,7 +24,6 @@ PORT = int(os.environ.get("PORT", "8080"))
 
 @app.route("/")
 def index():
-    """Return the greeting and hostname."""
     return jsonify(
         message=GREETING,
         hostname=socket.gethostname(),
@@ -33,13 +32,11 @@ def index():
 
 @app.route("/healthz")
 def healthz():
-    """Return the application health status."""
     return jsonify(status="ok"), 200
 
 
 @app.route("/info")
 def info():
-    """Return runtime configuration details."""
     return jsonify(
         greeting=GREETING,
         port=PORT,

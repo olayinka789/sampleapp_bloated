@@ -7,7 +7,7 @@ permissions:
 on:
   pull_request:
     branches:
-      - feature
+      - main
 
 jobs:
   lint_code_base:
@@ -34,18 +34,19 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pylint
+          python -m pip install -r app/requirements.txt
+          python -m pip install pylint
 
       - name: Analyze the code with pylint
         run: |
-          readarray -d '' -t py_files < <(git ls-files -z '*.py')
+          readarray -d '' -t py_files < <(git ls-files -z 'app/*.py')
           pylint "${py_files[@]}"
 
   sonarqube:
@@ -61,11 +62,11 @@ jobs:
       - name: Verify SonarQube configuration
         run: |
           if [ -z "$SONAR_HOST_URL" ]; then
-            echo "::error::SONAR_HOST_URL is missing. Add it as a repository Actions variable."
+            echo "::error::SONAR_HOST_URL is missing. Add it as an Actions variable."
             exit 1
           fi
           if [ -z "$SONAR_TOKEN" ]; then
-            echo "::error::SONAR_TOKEN is missing. Add it as a repository Actions secret."
+            echo "::error::SONAR_TOKEN is missing. Add it as an Actions secret."
             exit 1
           fi
 
@@ -90,7 +91,7 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -105,5 +106,3 @@ jobs:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
         run: |
           snyk test --file=app/requirements.txt --severity-threshold=high
-
-  
