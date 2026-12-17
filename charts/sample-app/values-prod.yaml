@@ -1,0 +1,19 @@
+replicaCount: 3
+
+image:
+  repository: "acerdemo1-dzd9bhadcsc7fkcz.azurecr.io/sample-app"
+  tag: ""
+
+podLabels:
+  environment: production
+
+environment:
+  GREETING: "Hello from the production sample app!"
+
+resources:
+  limits:
+    cpu: 500m
+    memory: 512Mi
+  requests:
+    cpu: 100m
+    memory: 256Mi

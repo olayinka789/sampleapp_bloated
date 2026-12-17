@@ -1,0 +1,16 @@
+replicaCount: 1
+
+image:
+  repository: "acerdemo1-dzd9bhadcsc7fkcz.azurecr.io/sample-app"
+  tag: ""
+
+environment:
+  GREETING: "Hello from the staging sample app!"
+
+resources:
+  limits:
+    cpu: 250m
+    memory: 256Mi
+  requests:
+    cpu: 50m
+    memory: 128Mi

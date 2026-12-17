@@ -4,14 +4,16 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
 
 permissions:
   id-token: write
   contents: read
+  pull-requests: write
 
 env:
   REGISTRY: acerdemo1-dzd9bhadcsc7fkcz.azurecr.io # Replace with your ACR login server
-  IMAGE_NAME: my-app
+  IMAGE_NAME: sample-app
 
 jobs:
   post_merge_and_CI_Ath:
@@ -48,6 +50,8 @@ jobs:
   Package_and_tagging:
     runs-on: ubuntu-latest
     needs: [post_merge_and_CI_Ath, login_to_azure]
+    outputs:
+      image_tag: ${{ steps.vars.outputs.sha_short }}
     permissions:
       contents: read
       security-events: write
@@ -104,4 +108,221 @@ jobs:
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.vars.outputs.sha_short }}
           cache-from: type=gha
 
-    
+  Gitops_helm_and_staging_deployment:
+    runs-on: ubuntu-latest
+    needs: Package_and_tagging
+    environment: staging
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Update staging image tag
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("charts/sample-app/values-staging.yaml")
+          text = path.read_text()
+          lines = text.splitlines()
+          updated = False
+          for index, line in enumerate(lines):
+              if line.startswith("  tag:"):
+                  lines[index] = '  tag: "${{ needs.Package_and_tagging.outputs.image_tag }}"'
+                  updated = True
+                  break
+          if not updated:
+              image_index = next((i for i, line in enumerate(lines) if line == "image:"), None)
+              if image_index is None:
+                  lines.insert(0, "image:")
+                  image_index = 0
+              lines.insert(image_index + 1, '  repository: "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"')
+              lines.insert(image_index + 2, '  tag: "${{ needs.Package_and_tagging.outputs.image_tag }}"')
+          path.write_text("\n".join(lines) + "\n")
+          PY
+
+      - name: Create and auto-merge staging bot pull request
+        run: |
+          branch="gitops/staging-${GITHUB_SHA::7}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add charts/sample-app/values-staging.yaml
+          git diff --cached --quiet && exit 0
+          git commit -m "chore(gitops): deploy ${{ needs.Package_and_tagging.outputs.image_tag }} to staging"
+          git push origin "$branch"
+          pr_url=$(gh pr create \
+            --base main \
+            --head "$branch" \
+            --title "Deploy ${{ needs.Package_and_tagging.outputs.image_tag }} to staging" \
+            --body "Automated staging promotion for image `${{ needs.Package_and_tagging.outputs.image_tag }}`.")
+          gh pr merge "$pr_url" --squash --auto --delete-branch
+
+          for attempt in $(seq 1 60); do
+            merged_at=$(gh pr view "$pr_url" --json mergedAt --jq '.mergedAt')
+            if [ "$merged_at" != "" ] && [ "$merged_at" != "null" ]; then
+              echo "Staging pull request merged"
+              break
+            fi
+            echo "Waiting for staging pull request to merge... ($attempt/60)"
+            sleep 10
+          done
+
+          merged_at=$(gh pr view "$pr_url" --json mergedAt --jq '.mergedAt')
+          if [ "$merged_at" = "" ] || [ "$merged_at" = "null" ]; then
+            echo "Timed out waiting for the staging pull request to merge" >&2
+            exit 1
+          fi
+
+      - name: Azure login for staging tests
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_STAGING_SUBSCRIPTION_ID }}
+          enable-AzPSSession: false
+
+      - name: Configure staging cluster access
+        run: |
+          az aks get-credentials \
+            --subscription "${{ secrets.AZURE_STAGING_SUBSCRIPTION_ID }}" \
+            --resource-group "${{ secrets.AKS_STAGING_RESOURCE_GROUP }}" \
+            --name "${{ secrets.AKS_STAGING_CLUSTER_NAME }}" \
+            --overwrite-existing
+
+      - name: Wait for Argo CD staging deployment
+        run: |
+          namespace="sample-app-staging"
+          expected_tag="${{ needs.Package_and_tagging.outputs.image_tag }}"
+
+          for attempt in $(seq 1 60); do
+            deployment_name=$(kubectl get deployments \
+              --namespace "$namespace" \
+              --selector app.kubernetes.io/name=sample-app \
+              --output jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+
+            if [ -n "$deployment_name" ]; then
+              current_image=$(kubectl get deployment "$deployment_name" \
+                --namespace "$namespace" \
+                --output jsonpath='{.spec.template.spec.containers[0].image}')
+
+              if [[ "$current_image" == *":$expected_tag" ]]; then
+                kubectl rollout status deployment/"$deployment_name" \
+                  --namespace "$namespace" \
+                  --timeout=5m
+                exit 0
+              fi
+            fi
+
+            echo "Waiting for Argo CD to deploy $expected_tag... ($attempt/60)"
+            sleep 10
+          done
+
+          echo "Timed out waiting for the staging deployment image $expected_tag" >&2
+          exit 1
+
+      - name: Run staging integration and API tests
+        run: |
+          namespace="sample-app-staging"
+          service_name=$(kubectl get services \
+            --namespace "$namespace" \
+            --selector app.kubernetes.io/name=sample-app \
+            --output jsonpath='{.items[0].metadata.name}')
+
+          if [ -z "$service_name" ]; then
+            echo "No staging Service found in $namespace" >&2
+            exit 1
+          fi
+
+          kubectl port-forward \
+            --namespace "$namespace" \
+            "service/$service_name" \
+            8080:80 &
+          port_forward_pid=$!
+          trap 'kill "$port_forward_pid" 2>/dev/null || true' EXIT
+
+          curl --fail --retry 30 --retry-delay 2 --retry-all-errors \
+            http://127.0.0.1:8080/healthz \
+            --output /tmp/staging-health.json
+
+          python3 - <<'PY'
+          import json
+          import urllib.request
+
+          def get_json(path):
+              with urllib.request.urlopen(f"http://127.0.0.1:8080{path}", timeout=10) as response:
+                  assert response.status == 200
+                  return json.load(response)
+
+          health = get_json("/healthz")
+          assert health == {"status": "ok"}, health
+
+          root = get_json("/")
+          assert "message" in root
+          assert "hostname" in root
+
+          info = get_json("/info")
+          assert info["greeting"] == "Hello from the staging sample app!", info
+          assert info["port"] == 8080, info
+          assert "hostname" in info
+
+          print("Staging integration and API tests passed")
+          PY
+
+  Gitops_helm_and_production_deployment:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    needs: Package_and_tagging
+    environment: production
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Update production image tag
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("charts/sample-app/values-prod.yaml")
+          text = path.read_text()
+          lines = text.splitlines()
+          updated = False
+          for index, line in enumerate(lines):
+              if line.startswith("  tag:"):
+                  lines[index] = '  tag: "${{ needs.Package_and_tagging.outputs.image_tag }}"'
+                  updated = True
+                  break
+          if not updated:
+              image_index = next((i for i, line in enumerate(lines) if line == "image:"), None)
+              if image_index is None:
+                  lines.insert(0, "image:")
+                  image_index = 0
+              lines.insert(image_index + 1, '  repository: "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"')
+              lines.insert(image_index + 2, '  tag: "${{ needs.Package_and_tagging.outputs.image_tag }}"')
+          path.write_text("\n".join(lines) + "\n")
+          PY
+
+      - name: Create production approval pull request
+        run: |
+          branch="gitops/prod-${GITHUB_SHA::7}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add charts/sample-app/values-prod.yaml
+          git diff --cached --quiet && exit 0
+          git commit -m "chore(gitops): promote ${{ needs.Package_and_tagging.outputs.image_tag }} to production"
+          git push origin "$branch"
+          gh pr create \
+            --base main \
+            --head "$branch" \
+            --title "Approve production deployment for ${{ needs.Package_and_tagging.outputs.image_tag }}" \
+            --body "Production promotion requires approval according to the repository branch protection rules. Argo CD will auto-sync after this pull request is approved and merged."
