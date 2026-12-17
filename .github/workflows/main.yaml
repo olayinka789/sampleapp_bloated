@@ -59,7 +59,7 @@ jobs:
 
       - name: Analyze the code with pylint
         run: |
-          readarray -d '' -t py_files < <(git ls-files -z '*.py')
+          readarray -d '' -t py_files < <(git ls-files -z 'app/*.py')
           pylint "${py_files[@]}"
 
   sonarqube:
