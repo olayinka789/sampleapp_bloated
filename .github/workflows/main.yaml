@@ -62,7 +62,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
       - name: Verify SonarQube configuration
         run: |
           if [ -z "$SONAR_HOST_URL" ]; then
