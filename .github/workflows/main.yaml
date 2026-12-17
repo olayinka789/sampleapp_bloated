@@ -1,10 +1,14 @@
+---
 name: Branching & PR checks
+
+permissions:
+  contents: read
 
 on:
   push:
     branches:
       - feature
-      - 'feature/**'
+      - "feature/**"
 
 jobs:
   lint_code_base:
@@ -41,7 +45,9 @@ jobs:
           pip install pylint
 
       - name: Analyze the code with pylint
-        run: pylint $(git ls-files '*.py')
+        run: |
+          readarray -d '' -t py_files < <(git ls-files -z '*.py')
+          pylint "${py_files[@]}"
 
   sonarqube:
     runs-on: ubuntu-latest
