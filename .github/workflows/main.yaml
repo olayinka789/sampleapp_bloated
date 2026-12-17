@@ -7,8 +7,12 @@ permissions:
 on:
   push:
     branches:
+      - main
       - feature
       - "feature/**"
+  pull_request:
+    branches:
+      - main
 
 jobs:
   lint_code_base:
