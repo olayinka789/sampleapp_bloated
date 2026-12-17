@@ -7,7 +7,7 @@ permissions:
 on:
   pull_request:
     branches:
-      - feature
+      - main
 
 jobs:
   lint_code_base:
