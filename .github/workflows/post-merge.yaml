@@ -1,0 +1,246 @@
+---
+name: Post-merge CI and Auth
+
+permissions:
+  contents: write
+  id-token: write
+
+on:
+  push:
+    branches:
+      - main
+
+env:
+  IMAGE_NAME: sampleapp-bloated
+
+jobs:
+  post_merge_ci_and_auth:
+    name: Post-merge CI and Auth
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install and verify dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r app/requirements.txt
+          python -m compileall -q app
+
+      - name: Authenticate to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+  packaging_and_tagging:
+    name: Packaging and tagging
+    needs: post_merge_ci_and_auth
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Authenticate to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Log in to Azure Container Registry
+        run: |
+          if [ -z "${{ vars.AZURE_REGISTRY_NAME }}" ]; then
+            echo "::error::AZURE_REGISTRY_NAME is not configured."
+            exit 1
+          fi
+          az acr login --name "${{ vars.AZURE_REGISTRY_NAME }}"
+
+      - name: Build and push image
+        id: image
+        env:
+          REGISTRY_LOGIN_SERVER: ${{ vars.AZURE_REGISTRY_LOGIN_SERVER }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          if [ -z "$REGISTRY_LOGIN_SERVER" ]; then
+            echo "::error::AZURE_REGISTRY_LOGIN_SERVER is not configured."
+            exit 1
+          fi
+          image="${REGISTRY_LOGIN_SERVER}/${IMAGE_NAME}:${IMAGE_TAG}"
+          docker build --tag "$image" .
+          docker push "$image"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+  gitops:
+    name: GitOps
+    needs: packaging_and_tagging
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Install yq
+        run: |
+          sudo wget -q \
+            https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 \
+            -O /usr/bin/yq
+          sudo chmod +x /usr/bin/yq
+
+      - name: Update GitOps image tag
+        env:
+          GITOPS_MANIFEST_PATH: ${{ vars.GITOPS_MANIFEST_PATH }}
+          IMAGE: ${{ needs.packaging_and_tagging.outputs.image }}
+        run: |
+          if [ -z "$GITOPS_MANIFEST_PATH" ]; then
+            echo "::error::GITOPS_MANIFEST_PATH is not configured."
+            exit 1
+          fi
+          if [ ! -f "$GITOPS_MANIFEST_PATH" ]; then
+            echo "::error::$GITOPS_MANIFEST_PATH does not exist."
+            exit 1
+          fi
+          yq -i '.image.tag = env(IMAGE)' "$GITOPS_MANIFEST_PATH"
+
+      - name: Commit GitOps update
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .
+          git diff --cached --quiet ||
+            git commit -m "Update image tag [skip ci]"
+          git push origin main
+
+  helm_and_staging:
+    name: Helm and staging
+    needs: gitops
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - name: Authenticate to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Configure Helm and staging cluster
+        env:
+          AKS_STAGING_RESOURCE_GROUP: ${{ vars.AKS_STAGING_RESOURCE_GROUP }}
+          AKS_STAGING_CLUSTER: ${{ vars.AKS_STAGING_CLUSTER }}
+          HELM_CHART_PATH: ${{ vars.HELM_CHART_PATH }}
+        run: |
+          for value in \
+            "$AKS_STAGING_RESOURCE_GROUP" \
+            "$AKS_STAGING_CLUSTER" \
+            "$HELM_CHART_PATH"; do
+            if [ -z "$value" ]; then
+              echo "::error::A staging Helm or AKS variable is missing."
+              exit 1
+            fi
+          done
+          az aks get-credentials \
+            --resource-group "$AKS_STAGING_RESOURCE_GROUP" \
+            --name "$AKS_STAGING_CLUSTER" \
+            --overwrite-existing
+
+      - name: Deploy to staging
+        env:
+          HELM_CHART_PATH: ${{ vars.HELM_CHART_PATH }}
+          HELM_RELEASE_NAME: ${{ vars.HELM_RELEASE_NAME }}
+          HELM_NAMESPACE: ${{ vars.HELM_STAGING_NAMESPACE }}
+          IMAGE: ${{ needs.packaging_and_tagging.outputs.image }}
+        run: |
+          helm upgrade --install "${HELM_RELEASE_NAME:-sampleapp-bloated}" \
+            "$HELM_CHART_PATH" \
+            --namespace "${HELM_NAMESPACE:-staging}" \
+            --create-namespace \
+            --set "image.repository=$IMAGE"
+
+  production_canary_deployment:
+    name: Production Canary Deployment
+    needs: helm_and_staging
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Authenticate to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Configure production cluster
+        env:
+          AKS_PRODUCTION_RESOURCE_GROUP: ${{ vars.AKS_PRODUCTION_RESOURCE_GROUP }}
+          AKS_PRODUCTION_CLUSTER: ${{ vars.AKS_PRODUCTION_CLUSTER }}
+        run: |
+          az aks get-credentials \
+            --resource-group "$AKS_PRODUCTION_RESOURCE_GROUP" \
+            --name "$AKS_PRODUCTION_CLUSTER" \
+            --overwrite-existing
+
+      - name: Deploy production canary
+        env:
+          HELM_CHART_PATH: ${{ vars.HELM_CHART_PATH }}
+          HELM_RELEASE_NAME: ${{ vars.HELM_RELEASE_NAME }}
+          HELM_NAMESPACE: ${{ vars.HELM_PRODUCTION_NAMESPACE }}
+          IMAGE: ${{ needs.packaging_and_tagging.outputs.image }}
+          CANARY_WEIGHT: ${{ vars.CANARY_WEIGHT }}
+        run: |
+          helm upgrade --install "${HELM_RELEASE_NAME:-sampleapp-bloated}" \
+            "$HELM_CHART_PATH" \
+            --namespace "${HELM_NAMESPACE:-production}" \
+            --create-namespace \
+            --set "image.repository=$IMAGE" \
+            --set "canary.weight=${CANARY_WEIGHT:-10}"
+
+  monitoring_and_rollback:
+    name: Monitoring and Rollback
+    needs: production_canary_deployment
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Authenticate to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Monitor canary and roll back on failure
+        env:
+          AKS_PRODUCTION_RESOURCE_GROUP: ${{ vars.AKS_PRODUCTION_RESOURCE_GROUP }}
+          AKS_PRODUCTION_CLUSTER: ${{ vars.AKS_PRODUCTION_CLUSTER }}
+          HELM_RELEASE_NAME: ${{ vars.HELM_RELEASE_NAME }}
+          HELM_NAMESPACE: ${{ vars.HELM_PRODUCTION_NAMESPACE }}
+          PRODUCTION_HEALTH_URL: ${{ vars.PRODUCTION_HEALTH_URL }}
+        run: |
+          az aks get-credentials \
+            --resource-group "$AKS_PRODUCTION_RESOURCE_GROUP" \
+            --name "$AKS_PRODUCTION_CLUSTER" \
+            --overwrite-existing
+
+          if kubectl rollout status \
+            deployment/"${HELM_RELEASE_NAME:-sampleapp-bloated}" \
+            --namespace "${HELM_NAMESPACE:-production}" \
+            --timeout=5m && \
+            curl --fail --silent --show-error --retry 5 \
+              "$PRODUCTION_HEALTH_URL"; then
+            echo "Canary is healthy."
+          else
+            echo "::error::Canary health check failed; rolling back."
+            helm rollback "${HELM_RELEASE_NAME:-sampleapp-bloated}" \
+              --namespace "${HELM_NAMESPACE:-production}"
+            exit 1
+          fi
