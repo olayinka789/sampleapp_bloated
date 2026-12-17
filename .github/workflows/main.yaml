@@ -1,4 +1,8 @@
+---
 name: Branching & PR checks
+
+permissions:
+  contents: read
 
 on:
   push:
