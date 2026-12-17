@@ -81,11 +81,11 @@ jobs:
       - name: Verify SonarQube configuration
         run: |
           if [ -z "$SONAR_HOST_URL" ]; then
-            echo "::error::SONAR_HOST_URL is missing. Add it as a repository Actions variable."
+            echo "::error::SONAR_HOST_URL is missing. Add it as an Actions variable."
             exit 1
           fi
           if [ -z "$SONAR_TOKEN" ]; then
-            echo "::error::SONAR_TOKEN is missing. Add it as a repository Actions secret."
+            echo "::error::SONAR_TOKEN is missing. Add it as an Actions secret."
             exit 1
           fi
 
@@ -125,5 +125,3 @@ jobs:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
         run: |
           snyk test --file=app/requirements.txt --severity-threshold=high
-
-  
