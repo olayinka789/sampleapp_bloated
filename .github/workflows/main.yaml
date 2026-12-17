@@ -5,14 +5,9 @@ permissions:
   contents: read
 
 on:
-  push:
-    branches:
-      - main
-      - feature
-      - "feature/**"
   pull_request:
     branches:
-      - main
+      - feature
 
 jobs:
   lint_code_base:
