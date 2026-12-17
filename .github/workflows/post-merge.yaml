@@ -4,6 +4,7 @@ name: Post-merge CI and Auth
 permissions:
   contents: write
   id-token: write
+  pull-requests: write
 
 on:
   push:
@@ -12,6 +13,8 @@ on:
 
 env:
   IMAGE_NAME: sampleapp-bloated
+  STAGING_VALUES: gitops/values-stag.yaml
+  PRODUCTION_VALUES: gitops/values-prod.yaml
 
 jobs:
   post_merge_ci_and_auth:
@@ -19,21 +22,32 @@ jobs:
     runs-on: ubuntu-latest
     environment: staging
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
 
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: app/requirements.txt
 
-      - name: Install and verify dependencies
+      - name: Cache npm and pip downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.npm
+            ~/.cache/pip
+          key: ${{ runner.os }}-python-npm-${{ hashFiles('app/requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-python-npm-
+
+      - name: Install dependencies and verify application
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r app/requirements.txt
           python -m compileall -q app
 
-      - name: Authenticate to Azure
+      - name: Authenticate to Azure with OIDC
         uses: azure/login@v2
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
@@ -41,16 +55,19 @@ jobs:
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
   packaging_and_tagging:
-    name: Packaging and tagging
+    name: Packaging and Tagging
     needs: post_merge_ci_and_auth
     runs-on: ubuntu-latest
     outputs:
-      image: ${{ steps.image.outputs.image }}
+      image: ${{ steps.push.outputs.image }}
+      repository: ${{ steps.push.outputs.repository }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
 
-      - name: Authenticate to Azure
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Authenticate to Azure with OIDC
         uses: azure/login@v2
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
@@ -59,34 +76,49 @@ jobs:
 
       - name: Log in to Azure Container Registry
         run: |
-          if [ -z "${{ vars.AZURE_REGISTRY_NAME }}" ]; then
-            echo "::error::AZURE_REGISTRY_NAME is not configured."
-            exit 1
-          fi
           az acr login --name "${{ vars.AZURE_REGISTRY_NAME }}"
 
-      - name: Build and push image
-        id: image
+      - name: Build image for scanning
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: sampleapp-bloated:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Scan image for critical vulnerabilities
+        uses: aquasecurity/trivy-action@0.33.1
+        with:
+          image-ref: sampleapp-bloated:${{ github.sha }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL
+
+      - name: Push approved image to ACR
+        id: push
         env:
           REGISTRY_LOGIN_SERVER: ${{ vars.AZURE_REGISTRY_LOGIN_SERVER }}
-          IMAGE_TAG: ${{ github.sha }}
         run: |
-          if [ -z "$REGISTRY_LOGIN_SERVER" ]; then
-            echo "::error::AZURE_REGISTRY_LOGIN_SERVER is not configured."
-            exit 1
-          fi
-          image="${REGISTRY_LOGIN_SERVER}/${IMAGE_NAME}:${IMAGE_TAG}"
-          docker build --tag "$image" .
+          repository="${REGISTRY_LOGIN_SERVER}/${IMAGE_NAME}"
+          image="${repository}:${GITHUB_SHA}"
+          docker tag "sampleapp-bloated:${GITHUB_SHA}" "$image"
           docker push "$image"
           echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "repository=$repository" >> "$GITHUB_OUTPUT"
 
-  gitops:
-    name: GitOps
+  gitops_helm_staging:
+    name: GitOps, Helm and Staging
     needs: packaging_and_tagging
     runs-on: ubuntu-latest
+    environment: staging
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IMAGE: ${{ needs.packaging_and_tagging.outputs.image }}
+      REPOSITORY: ${{ needs.packaging_and_tagging.outputs.repository }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
@@ -97,36 +129,30 @@ jobs:
             -O /usr/bin/yq
           sudo chmod +x /usr/bin/yq
 
-      - name: Update GitOps image tag
-        env:
-          GITOPS_MANIFEST_PATH: ${{ vars.GITOPS_MANIFEST_PATH }}
-          IMAGE: ${{ needs.packaging_and_tagging.outputs.image }}
+      - name: Update staging GitOps values on main
         run: |
-          if [ -z "$GITOPS_MANIFEST_PATH" ]; then
-            echo "::error::GITOPS_MANIFEST_PATH is not configured."
-            exit 1
-          fi
-          if [ ! -f "$GITOPS_MANIFEST_PATH" ]; then
-            echo "::error::$GITOPS_MANIFEST_PATH does not exist."
-            exit 1
-          fi
-          yq -i '.image.tag = env(IMAGE)' "$GITOPS_MANIFEST_PATH"
-
-      - name: Commit GitOps update
-        run: |
+          test -f "$STAGING_VALUES"
+          yq -i \
+            '.image.repository = strenv(REPOSITORY) | .image.tag = strenv(GITHUB_SHA)' \
+            "$STAGING_VALUES"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add .
-          git diff --cached --quiet ||
-            git commit -m "Update image tag [skip ci]"
-          git push origin main
+          git switch -c "gitops/staging-${GITHUB_SHA}"
+          git add "$STAGING_VALUES"
+          git diff --cached --quiet && exit 0
+          git commit -m "Deploy staging image ${GITHUB_SHA}"
+          git push --set-upstream origin "gitops/staging-${GITHUB_SHA}"
+          gh pr create \
+            --base main \
+            --head "gitops/staging-${GITHUB_SHA}" \
+            --title "Deploy ${GITHUB_SHA} to staging" \
+            --body "Automated staging GitOps update from commit ${GITHUB_SHA}."
 
-  helm_and_staging:
-    name: Helm and staging
-    needs: gitops
-    runs-on: ubuntu-latest
-    environment: staging
-    steps:
+      - name: Auto-merge staging PR
+        run: |
+          pr=$(gh pr view "gitops/staging-${GITHUB_SHA}" --json number --jq '.number')
+          gh pr merge "$pr" --squash --auto --delete-branch
+
       - name: Authenticate to Azure
         uses: azure/login@v2
         with:
@@ -134,113 +160,149 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Configure Helm and staging cluster
-        env:
-          AKS_STAGING_RESOURCE_GROUP: ${{ vars.AKS_STAGING_RESOURCE_GROUP }}
-          AKS_STAGING_CLUSTER: ${{ vars.AKS_STAGING_CLUSTER }}
-          HELM_CHART_PATH: ${{ vars.HELM_CHART_PATH }}
+      - name: Configure staging AKS context
         run: |
-          for value in \
-            "$AKS_STAGING_RESOURCE_GROUP" \
-            "$AKS_STAGING_CLUSTER" \
-            "$HELM_CHART_PATH"; do
-            if [ -z "$value" ]; then
-              echo "::error::A staging Helm or AKS variable is missing."
-              exit 1
-            fi
-          done
           az aks get-credentials \
-            --resource-group "$AKS_STAGING_RESOURCE_GROUP" \
-            --name "$AKS_STAGING_CLUSTER" \
+            --resource-group "${{ vars.AKS_STAGING_RESOURCE_GROUP }}" \
+            --name "${{ vars.AKS_STAGING_CLUSTER }}" \
             --overwrite-existing
 
-      - name: Deploy to staging
+      - name: Sync Argo CD staging application
         env:
-          HELM_CHART_PATH: ${{ vars.HELM_CHART_PATH }}
-          HELM_RELEASE_NAME: ${{ vars.HELM_RELEASE_NAME }}
-          HELM_NAMESPACE: ${{ vars.HELM_STAGING_NAMESPACE }}
-          IMAGE: ${{ needs.packaging_and_tagging.outputs.image }}
+          ARGOCD_AUTH_TOKEN: ${{ secrets.ARGOCD_AUTH_TOKEN }}
         run: |
-          helm upgrade --install "${HELM_RELEASE_NAME:-sampleapp-bloated}" \
-            "$HELM_CHART_PATH" \
-            --namespace "${HELM_NAMESPACE:-staging}" \
-            --create-namespace \
-            --set "image.repository=$IMAGE"
+          test -n "$ARGOCD_AUTH_TOKEN"
+          curl --fail --silent --show-error --location \
+            https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64 \
+            --output /tmp/argocd
+          chmod +x /tmp/argocd
+          sudo mv /tmp/argocd /usr/local/bin/argocd
+          export ARGOCD_SERVER="${{ vars.ARGOCD_SERVER }}"
+          export ARGOCD_AUTH_TOKEN
+          argocd app sync "${{ vars.ARGOCD_STAGING_APP }}"
+          argocd app wait "${{ vars.ARGOCD_STAGING_APP }}" \
+            --health --timeout 600
 
-  production_canary_deployment:
+      - name: Run integrated and API tests
+        env:
+          STAGING_HEALTH_URL: ${{ vars.STAGING_HEALTH_URL }}
+          STAGING_API_URL: ${{ vars.STAGING_API_URL }}
+        run: |
+          curl --fail --silent --show-error --retry 10 --retry-delay 3 \
+            "$STAGING_HEALTH_URL"
+          curl --fail --silent --show-error --retry 10 --retry-delay 3 \
+            "$STAGING_API_URL"
+
+  production_values:
+    name: Production GitOps Values
+    needs: gitops_helm_staging
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IMAGE: ${{ needs.packaging_and_tagging.outputs.image }}
+      REPOSITORY: ${{ needs.packaging_and_tagging.outputs.repository }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install yq
+        run: |
+          sudo wget -q \
+            https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 \
+            -O /usr/bin/yq
+          sudo chmod +x /usr/bin/yq
+
+      - name: Create production values PR
+        run: |
+          test -f "$PRODUCTION_VALUES"
+          yq -i \
+            '.image.repository = strenv(REPOSITORY) | .image.tag = strenv(GITHUB_SHA)' \
+            "$PRODUCTION_VALUES"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "gitops/production-${GITHUB_SHA}"
+          git add "$PRODUCTION_VALUES"
+          git diff --cached --quiet && exit 0
+          git commit -m "Promote ${GITHUB_SHA} to production"
+          git push --set-upstream origin "gitops/production-${GITHUB_SHA}"
+          gh pr create \
+            --base main \
+            --head "gitops/production-${GITHUB_SHA}" \
+            --title "Approve production promotion ${GITHUB_SHA}" \
+            --body "Production values update for commit ${GITHUB_SHA}. Peer approval is required."
+
+  production_promotion:
     name: Production Canary Deployment
-    needs: helm_and_staging
+    needs:
+      - packaging_and_tagging
+      - gitops_helm_staging
     runs-on: ubuntu-latest
     environment: production
     steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+
+      - name: Detect production values promotion
+        id: promotion
+        run: |
+          if git diff --quiet HEAD^ HEAD -- "$PRODUCTION_VALUES"; then
+            echo "promoted=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "promoted=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Authenticate to Azure
+        if: steps.promotion.outputs.promoted == 'true'
         uses: azure/login@v2
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Configure production cluster
-        env:
-          AKS_PRODUCTION_RESOURCE_GROUP: ${{ vars.AKS_PRODUCTION_RESOURCE_GROUP }}
-          AKS_PRODUCTION_CLUSTER: ${{ vars.AKS_PRODUCTION_CLUSTER }}
+      - name: Configure production AKS context
+        if: steps.promotion.outputs.promoted == 'true'
         run: |
           az aks get-credentials \
-            --resource-group "$AKS_PRODUCTION_RESOURCE_GROUP" \
-            --name "$AKS_PRODUCTION_CLUSTER" \
+            --resource-group "${{ vars.AKS_PRODUCTION_RESOURCE_GROUP }}" \
+            --name "${{ vars.AKS_PRODUCTION_CLUSTER }}" \
             --overwrite-existing
 
-      - name: Deploy production canary
+      - name: Sync Argo CD production application
+        if: steps.promotion.outputs.promoted == 'true'
         env:
-          HELM_CHART_PATH: ${{ vars.HELM_CHART_PATH }}
-          HELM_RELEASE_NAME: ${{ vars.HELM_RELEASE_NAME }}
-          HELM_NAMESPACE: ${{ vars.HELM_PRODUCTION_NAMESPACE }}
-          IMAGE: ${{ needs.packaging_and_tagging.outputs.image }}
-          CANARY_WEIGHT: ${{ vars.CANARY_WEIGHT }}
+          ARGOCD_AUTH_TOKEN: ${{ secrets.ARGOCD_AUTH_TOKEN }}
         run: |
-          helm upgrade --install "${HELM_RELEASE_NAME:-sampleapp-bloated}" \
-            "$HELM_CHART_PATH" \
-            --namespace "${HELM_NAMESPACE:-production}" \
-            --create-namespace \
-            --set "image.repository=$IMAGE" \
-            --set "canary.weight=${CANARY_WEIGHT:-10}"
+          test -n "$ARGOCD_AUTH_TOKEN"
+          curl --fail --silent --show-error --location \
+            https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64 \
+            --output /tmp/argocd
+          chmod +x /tmp/argocd
+          sudo mv /tmp/argocd /usr/local/bin/argocd
+          export ARGOCD_SERVER="${{ vars.ARGOCD_SERVER }}"
+          export ARGOCD_AUTH_TOKEN
+          argocd app sync "${{ vars.ARGOCD_PRODUCTION_APP }}"
+          argocd app wait "${{ vars.ARGOCD_PRODUCTION_APP }}" \
+            --health --timeout 600
 
-  monitoring_and_rollback:
-    name: Monitoring and Rollback
-    needs: production_canary_deployment
-    runs-on: ubuntu-latest
-    environment: production
-    steps:
-      - name: Authenticate to Azure
-        uses: azure/login@v2
-        with:
-          client-id: ${{ vars.AZURE_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-
-      - name: Monitor canary and roll back on failure
+      - name: Monitor production and roll back on failure
+        if: steps.promotion.outputs.promoted == 'true'
         env:
-          AKS_PRODUCTION_RESOURCE_GROUP: ${{ vars.AKS_PRODUCTION_RESOURCE_GROUP }}
-          AKS_PRODUCTION_CLUSTER: ${{ vars.AKS_PRODUCTION_CLUSTER }}
-          HELM_RELEASE_NAME: ${{ vars.HELM_RELEASE_NAME }}
-          HELM_NAMESPACE: ${{ vars.HELM_PRODUCTION_NAMESPACE }}
           PRODUCTION_HEALTH_URL: ${{ vars.PRODUCTION_HEALTH_URL }}
         run: |
-          az aks get-credentials \
-            --resource-group "$AKS_PRODUCTION_RESOURCE_GROUP" \
-            --name "$AKS_PRODUCTION_CLUSTER" \
-            --overwrite-existing
-
-          if kubectl rollout status \
-            deployment/"${HELM_RELEASE_NAME:-sampleapp-bloated}" \
-            --namespace "${HELM_NAMESPACE:-production}" \
-            --timeout=5m && \
-            curl --fail --silent --show-error --retry 5 \
-              "$PRODUCTION_HEALTH_URL"; then
-            echo "Canary is healthy."
+          if curl --fail --silent --show-error --retry 10 --retry-delay 3 \
+            "$PRODUCTION_HEALTH_URL"; then
+            echo "Production is healthy."
           else
-            echo "::error::Canary health check failed; rolling back."
-            helm rollback "${HELM_RELEASE_NAME:-sampleapp-bloated}" \
-              --namespace "${HELM_NAMESPACE:-production}"
+            echo "::error::Production health check failed; rolling back."
+            curl --fail --silent --show-error --location \
+              https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64 \
+              --output /tmp/argocd
+            chmod +x /tmp/argocd
+            sudo mv /tmp/argocd /usr/local/bin/argocd
+            export ARGOCD_SERVER="${{ vars.ARGOCD_SERVER }}"
+            export ARGOCD_AUTH_TOKEN="${{ secrets.ARGOCD_AUTH_TOKEN }}"
+            argocd app rollback "${{ vars.ARGOCD_PRODUCTION_APP }}"
+            argocd app wait "${{ vars.ARGOCD_PRODUCTION_APP }}" \
+              --health --timeout 600
             exit 1
           fi
