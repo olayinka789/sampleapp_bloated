@@ -2,7 +2,7 @@ replicaCount: 1
 
 image:
   repository: "acerdemo1-dzd9bhadcsc7fkcz.azurecr.io/sample-app"
-  tag: "b61f69e"
+  tag: "e8845a9"
 
 environment:
   GREETING: "Hello from the staging sample app!"
