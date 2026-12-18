@@ -2,7 +2,7 @@ replicaCount: 3
 
 image:
   repository: "acerdemo1-dzd9bhadcsc7fkcz.azurecr.io/sample-app"
-  tag: "cc6512d"
+  tag: "c4bd4a9"
 
 podLabels:
   environment: production
