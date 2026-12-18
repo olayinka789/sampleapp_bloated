@@ -119,7 +119,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Check out repository 
+      - name: Check out repository
         uses: actions/checkout@v4
 
       - name: Update staging image tag
@@ -183,16 +183,22 @@ jobs:
           namespace="sample-app-staging"
           expected_tag="${{ needs.Package_and_tagging.outputs.image_tag }}"
 
+          kubectl annotate application.argoproj.io/sample-app-staging \
+            --namespace argocd \
+            argocd.argoproj.io/refresh=hard \
+            --overwrite 2>/dev/null || true
+
           for attempt in $(seq 1 60); do
             deployment_name=$(kubectl get deployments \
               --namespace "$namespace" \
               --selector app.kubernetes.io/name=sample-app \
               --output jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
 
+            current_image=""
             if [ -n "$deployment_name" ]; then
               current_image=$(kubectl get deployment "$deployment_name" \
                 --namespace "$namespace" \
-                --output jsonpath='{.spec.template.spec.containers[0].image}')
+                --output jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)
 
               if [[ "$current_image" == *":$expected_tag" ]]; then
                 kubectl rollout status deployment/"$deployment_name" \
@@ -202,11 +208,20 @@ jobs:
               fi
             fi
 
-            echo "Waiting for Argo CD to deploy $expected_tag... ($attempt/60)"
+            echo "Waiting for Argo CD to deploy $expected_tag (current: ${current_image:-<none>})... ($attempt/60)"
             sleep 10
           done
 
           echo "Timed out waiting for the staging deployment image $expected_tag" >&2
+          kubectl get deployments --namespace "$namespace" -o wide || true
+          kubectl get pods --namespace "$namespace" -o wide || true
+          kubectl get events --namespace "$namespace" --sort-by=.lastTimestamp | tail -n 15 || true
+          kubectl get application.argoproj.io sample-app-staging --namespace argocd \
+            -o jsonpath='sync={.status.sync.status} health={.status.health.status} message={.status.operationState.message} conditions={.status.conditions}{"\n"}' \
+            2>/dev/null || true
+          kubectl get applicationset.argoproj.io sample-app --namespace argocd \
+            -o jsonpath='conditions={.status.conditions}{"\n"}' \
+            2>/dev/null || true
           exit 1
 
       - name: Run staging integration and API tests
