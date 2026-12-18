@@ -29,6 +29,20 @@ rollout:
   dynamicStableScale: true
   maxSurge: 1
   maxUnavailable: 0
+  analysis:
+    enabled: true
+    prometheusAddress: "http://prometheus-server.monitoring.svc.cluster.local"
+    startingStep: 1
+    initialDelay: "30s"
+    interval: "30s"
+    failureLimit: 2
+    inconclusiveLimit: 3
+    minSuccessRate: "0.95"
+    maxP95LatencySeconds: "0.5"
   steps:
     - setWeight: 10
-    - pause: {}
+    - pause:
+        duration: 2m
+    - setWeight: 50
+    - pause:
+        duration: 2m

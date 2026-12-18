@@ -1,0 +1,50 @@
+{{- if .Values.rollout.analysis.enabled }}
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: {{ include "sample-app.fullname" . }}-canary-health
+  labels:
+    app.kubernetes.io/name: {{ include "sample-app.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  args:
+    - name: namespace
+      value: {{ .Release.Namespace | quote }}
+    - name: ingress
+      value: {{ include "sample-app.fullname" . | quote }}
+  metrics:
+    - name: canary-success-rate
+      interval: {{ .Values.rollout.analysis.interval }}
+      initialDelay: {{ .Values.rollout.analysis.initialDelay }}
+      successCondition: result[0] >= {{ .Values.rollout.analysis.minSuccessRate }}
+      failureLimit: {{ .Values.rollout.analysis.failureLimit }}
+      inconclusiveLimit: {{ .Values.rollout.analysis.inconclusiveLimit }}
+      provider:
+        prometheus:
+          address: {{ .Values.rollout.analysis.prometheusAddress | quote }}
+          query: |
+            1 - (
+              (sum(rate(nginx_ingress_controller_requests{namespace="{{`{{args.namespace}}`}}",ingress="{{`{{args.ingress}}`}}",canary!="",status=~"5.."}[2m])) or vector(0))
+              /
+              (sum(rate(nginx_ingress_controller_requests{namespace="{{`{{args.namespace}}`}}",ingress="{{`{{args.ingress}}`}}",canary!=""}[2m])) > 0)
+            ) or vector(1)
+    - name: canary-p95-latency-seconds
+      interval: {{ .Values.rollout.analysis.interval }}
+      initialDelay: {{ .Values.rollout.analysis.initialDelay }}
+      successCondition: result[0] <= {{ .Values.rollout.analysis.maxP95LatencySeconds }}
+      failureLimit: {{ .Values.rollout.analysis.failureLimit }}
+      inconclusiveLimit: {{ .Values.rollout.analysis.inconclusiveLimit }}
+      provider:
+        prometheus:
+          address: {{ .Values.rollout.analysis.prometheusAddress | quote }}
+          query: |
+            (
+              histogram_quantile(
+                0.95,
+                sum by (le) (
+                  rate(nginx_ingress_controller_request_duration_seconds_bucket{namespace="{{`{{args.namespace}}`}}",ingress="{{`{{args.ingress}}`}}",canary!=""}[2m])
+                )
+              )
+              and on() (sum(rate(nginx_ingress_controller_request_duration_seconds_count{namespace="{{`{{args.namespace}}`}}",ingress="{{`{{args.ingress}}`}}",canary!=""}[2m])) > 0)
+            ) or vector(0)
+{{- end }}
