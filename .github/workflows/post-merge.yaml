@@ -7,6 +7,7 @@ on:
     paths-ignore:
       - charts/sample-app/values-staging.yaml
       - charts/sample-app/values-prod.yaml
+      - charts/sample-app-rollout/values-prod.yaml
   workflow_dispatch:
 
 permissions:
@@ -306,7 +307,7 @@ jobs:
       - name: Update production image tag
         run: >-
           python3 .github/scripts/update_image_tag.py
-          charts/sample-app/values-prod.yaml
+          charts/sample-app-rollout/values-prod.yaml
           "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
           "${{ needs.Package_and_tagging.outputs.image_tag }}"
 
@@ -316,7 +317,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -b "$branch"
-          git add charts/sample-app/values-prod.yaml
+          git add charts/sample-app-rollout/values-prod.yaml
           git diff --cached --quiet && exit 0
           git commit -m "chore(gitops): promote ${{ needs.Package_and_tagging.outputs.image_tag }} to production"
           git push origin "$branch"
