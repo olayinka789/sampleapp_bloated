@@ -183,12 +183,24 @@ jobs:
           namespace="sample-app-staging"
           expected_tag="${{ needs.Package_and_tagging.outputs.image_tag }}"
 
-          kubectl annotate application.argoproj.io/sample-app-staging \
-            --namespace argocd \
-            argocd.argoproj.io/refresh=hard \
-            --overwrite 2>/dev/null || true
+          if kubectl get namespace argocd >/dev/null 2>&1; then
+            kubectl apply -f argocd/bootstrap/root-app.yaml
+            kubectl annotate application.argoproj.io/platform-applications \
+              --namespace argocd \
+              argocd.argoproj.io/refresh=hard \
+              --overwrite 2>/dev/null || true
+          fi
 
+          refreshed_app=false
           for attempt in $(seq 1 60); do
+            if [ "$refreshed_app" = "false" ] && kubectl get application.argoproj.io/sample-app-staging --namespace argocd >/dev/null 2>&1; then
+              kubectl annotate application.argoproj.io/sample-app-staging \
+                --namespace argocd \
+                argocd.argoproj.io/refresh=hard \
+                --overwrite 2>/dev/null || true
+              refreshed_app=true
+            fi
+
             deployment_name=$(kubectl get deployments \
               --namespace "$namespace" \
               --selector app.kubernetes.io/name=sample-app \
@@ -216,11 +228,14 @@ jobs:
           kubectl get deployments --namespace "$namespace" -o wide || true
           kubectl get pods --namespace "$namespace" -o wide || true
           kubectl get events --namespace "$namespace" --sort-by=.lastTimestamp | tail -n 15 || true
+          kubectl get application.argoproj.io platform-applications --namespace argocd \
+            -o jsonpath='platform-applications sync={.status.sync.status} health={.status.health.status} message={.status.operationState.message} conditions={.status.conditions}{"\n"}' \
+            2>/dev/null || true
           kubectl get application.argoproj.io sample-app-staging --namespace argocd \
-            -o jsonpath='sync={.status.sync.status} health={.status.health.status} message={.status.operationState.message} conditions={.status.conditions}{"\n"}' \
+            -o jsonpath='sample-app-staging sync={.status.sync.status} health={.status.health.status} message={.status.operationState.message} conditions={.status.conditions}{"\n"}' \
             2>/dev/null || true
           kubectl get applicationset.argoproj.io sample-app --namespace argocd \
-            -o jsonpath='conditions={.status.conditions}{"\n"}' \
+            -o jsonpath='sample-app conditions={.status.conditions}{"\n"}' \
             2>/dev/null || true
           exit 1
 

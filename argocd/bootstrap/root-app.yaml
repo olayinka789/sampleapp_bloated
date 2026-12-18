@@ -12,7 +12,7 @@ spec:
     directory:
       recurse: true
   destination:
-    name: stag-aks
+    name: in-cluster
     namespace: argocd
   syncPolicy:
     automated:
