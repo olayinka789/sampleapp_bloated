@@ -10,10 +10,12 @@ spec:
           - environment: staging
             clusterName: in-cluster
             namespace: sample-app-staging
+            chartPath: charts/sample-app
             valuesFile: values-staging.yaml
           - environment: production
             clusterName: prod-aks
             namespace: sample-app-production
+            chartPath: charts/sample-app-rollout
             valuesFile: values-prod.yaml
   template:
     metadata:
@@ -25,7 +27,7 @@ spec:
       source:
         repoURL: https://github.com/olayinka789/sampleapp_bloated.git
         targetRevision: main
-        path: charts/sample-app
+        path: "{{chartPath}}"
         helm:
           valueFiles:
             - values.yaml
