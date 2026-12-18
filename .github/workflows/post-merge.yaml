@@ -123,28 +123,11 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Update staging image tag
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-
-          path = Path("charts/sample-app/values-staging.yaml")
-          text = path.read_text()
-          lines = text.splitlines()
-          updated = False
-          for index, line in enumerate(lines):
-              if line.startswith("  tag:"):
-                  lines[index] = '  tag: "${{ needs.Package_and_tagging.outputs.image_tag }}"'
-                  updated = True
-                  break
-          if not updated:
-              image_index = next((i for i, line in enumerate(lines) if line == "image:"), None)
-              if image_index is None:
-                  lines.insert(0, "image:")
-                  image_index = 0
-              lines.insert(image_index + 1, '  repository: "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"')
-              lines.insert(image_index + 2, '  tag: "${{ needs.Package_and_tagging.outputs.image_tag }}"')
-          path.write_text("\n".join(lines) + "\n")
-          PY
+        run: >-
+          python3 .github/scripts/update_image_tag.py
+          charts/sample-app/values-staging.yaml
+          "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
+          "${{ needs.Package_and_tagging.outputs.image_tag }}"
 
       - name: Create and auto-merge staging bot pull request
         run: |
@@ -289,28 +272,11 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Update production image tag
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-
-          path = Path("charts/sample-app/values-prod.yaml")
-          text = path.read_text()
-          lines = text.splitlines()
-          updated = False
-          for index, line in enumerate(lines):
-              if line.startswith("  tag:"):
-                  lines[index] = '  tag: "${{ needs.Package_and_tagging.outputs.image_tag }}"'
-                  updated = True
-                  break
-          if not updated:
-              image_index = next((i for i, line in enumerate(lines) if line == "image:"), None)
-              if image_index is None:
-                  lines.insert(0, "image:")
-                  image_index = 0
-              lines.insert(image_index + 1, '  repository: "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"')
-              lines.insert(image_index + 2, '  tag: "${{ needs.Package_and_tagging.outputs.image_tag }}"')
-          path.write_text("\n".join(lines) + "\n")
-          PY
+        run: >-
+          python3 .github/scripts/update_image_tag.py
+          charts/sample-app/values-prod.yaml
+          "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
+          "${{ needs.Package_and_tagging.outputs.image_tag }}"
 
       - name: Create production approval pull request
         run: |
