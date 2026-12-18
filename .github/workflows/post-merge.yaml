@@ -113,6 +113,7 @@ jobs:
     needs: Package_and_tagging
     environment: staging
     permissions:
+      id-token: write
       contents: write
       pull-requests: write
     env:
