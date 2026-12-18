@@ -159,7 +159,7 @@ jobs:
             --base main \
             --head "$branch" \
             --title "Deploy ${{ needs.Package_and_tagging.outputs.image_tag }} to staging" \
-            --body "Automated staging promotion for image `${{ needs.Package_and_tagging.outputs.image_tag }}`.")
+            --body "Automated staging promotion for image ${{ needs.Package_and_tagging.outputs.image_tag }}.")
           gh pr merge "$pr_url" --squash --auto --delete-branch
 
           for attempt in $(seq 1 60); do
