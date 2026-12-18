@@ -126,45 +126,29 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Update staging image tag
-        run: >-
-          python3 .github/scripts/update_image_tag.py
-          charts/sample-app/values-staging.yaml
-          "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
-          "${{ needs.Package_and_tagging.outputs.image_tag }}"
+      - name: Capture previous staging image tag
+        id: prev_tag
+        run: |
+          tag=$(python3 -c '
+          from pathlib import Path
+          for line in Path("charts/sample-app/values-staging.yaml").read_text().splitlines():
+              if line.startswith("  tag:"):
+                  print(line.split(":", 1)[1].strip().strip("\"\x27"))
+                  break
+          ')
+          echo "previous_tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Create and auto-merge staging bot pull request
-        run: |
-          branch="gitops/staging-${GITHUB_SHA::7}-${GITHUB_RUN_ATTEMPT}"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -b "$branch"
-          git add charts/sample-app/values-staging.yaml
-          git diff --cached --quiet && exit 0
-          git commit -m "chore(gitops): deploy ${{ needs.Package_and_tagging.outputs.image_tag }} to staging"
-          git push origin "$branch"
-          pr_url=$(gh pr create \
-            --base main \
-            --head "$branch" \
-            --title "Deploy ${{ needs.Package_and_tagging.outputs.image_tag }} to staging" \
-            --body "Automated staging promotion for image ${{ needs.Package_and_tagging.outputs.image_tag }}.")
-          gh pr merge "$pr_url" --squash --delete-branch
-
-          for attempt in $(seq 1 60); do
-            merged_at=$(gh pr view "$pr_url" --json mergedAt --jq '.mergedAt')
-            if [ "$merged_at" != "" ] && [ "$merged_at" != "null" ]; then
-              echo "Staging pull request merged"
-              break
-            fi
-            echo "Waiting for staging pull request to merge... ($attempt/60)"
-            sleep 10
-          done
-
-          merged_at=$(gh pr view "$pr_url" --json mergedAt --jq '.mergedAt')
-          if [ "$merged_at" = "" ] || [ "$merged_at" = "null" ]; then
-            echo "Timed out waiting for the staging pull request to merge" >&2
-            exit 1
-          fi
+        run: >-
+          python3 .github/scripts/gitops_pr.py
+          --values-file charts/sample-app/values-staging.yaml
+          --repository "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
+          --tag "${{ needs.Package_and_tagging.outputs.image_tag }}"
+          --branch "gitops/staging-${GITHUB_SHA::7}-${GITHUB_RUN_ATTEMPT}"
+          --commit-message "chore(gitops): deploy ${{ needs.Package_and_tagging.outputs.image_tag }} to staging"
+          --pr-title "Deploy ${{ needs.Package_and_tagging.outputs.image_tag }} to staging"
+          --pr-body "Automated staging promotion for image ${{ needs.Package_and_tagging.outputs.image_tag }}."
+          --auto-merge
 
       - name: Azure login for staging tests
         uses: azure/login@v3
@@ -290,6 +274,27 @@ jobs:
 
           print("Staging integration and API tests passed")
           PY
+
+      - name: Rollback staging on failure
+        if: >-
+          failure() &&
+          steps.prev_tag.outputs.previous_tag != '' &&
+          steps.prev_tag.outputs.previous_tag != needs.Package_and_tagging.outputs.image_tag
+        run: |
+          python3 .github/scripts/gitops_pr.py \
+            --values-file charts/sample-app/values-staging.yaml \
+            --repository "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}" \
+            --tag "${{ steps.prev_tag.outputs.previous_tag }}" \
+            --branch "gitops/staging-rollback-${GITHUB_SHA::7}-${GITHUB_RUN_ATTEMPT}" \
+            --commit-message "chore(gitops): rollback staging to ${{ steps.prev_tag.outputs.previous_tag }}" \
+            --pr-title "Rollback staging deployment to ${{ steps.prev_tag.outputs.previous_tag }}" \
+            --pr-body "Automated staging rollback after verification failure for ${{ needs.Package_and_tagging.outputs.image_tag }}." \
+            --auto-merge
+
+          kubectl annotate application.argoproj.io/sample-app-staging \
+            --namespace argocd \
+            argocd.argoproj.io/refresh=hard \
+            --overwrite 2>/dev/null || true
 
   Gitops_helm_and_production_deployment:
     runs-on: ubuntu-latest
