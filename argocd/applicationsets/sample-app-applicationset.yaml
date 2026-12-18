@@ -1,0 +1,41 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: sample-app
+  namespace: argocd
+spec:
+  generators:
+    - list:
+        elements:
+          - environment: staging
+            clusterName: stag-aks
+            namespace: sample-app-staging
+            valuesFile: values-staging.yaml
+          - environment: production
+            clusterName: prod-aks
+            namespace: sample-app-production
+            valuesFile: values-prod.yaml
+  template:
+    metadata:
+      name: sample-app-{{environment}}
+      labels:
+        app.kubernetes.io/environment: "{{environment}}"
+    spec:
+      project: default
+      source:
+        repoURL: https://github.com/olayinka789/sampleapp_bloated.git
+        targetRevision: main
+        path: charts/sample-app
+        helm:
+          valueFiles:
+            - values.yaml
+            - "{{valuesFile}}"
+      destination:
+        name: "{{clusterName}}"
+        namespace: "{{namespace}}"
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - CreateNamespace=true
