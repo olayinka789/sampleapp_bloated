@@ -1,0 +1,215 @@
+name: Production Rollout Monitor and Rollback
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - charts/sample-app-rollout/**
+  workflow_dispatch:
+    inputs:
+      expected_tag:
+        description: "Expected production image tag (defaults to values-prod.yaml)"
+        required: false
+        type: string
+
+concurrency:
+  group: prod-rollout-monitor
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: write
+  pull-requests: write
+
+env:
+  REGISTRY: acerdemo1-dzd9bhadcsc7fkcz.azurecr.io
+  IMAGE_NAME: sample-app
+  PROD_NAMESPACE: sample-app-production
+  ROLLOUT_NAME: sample-app-production-sample-app
+
+jobs:
+  monitor_and_rollback_production:
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Resolve target and previous production tags
+        id: tags
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+          from pathlib import Path
+
+          def extract_tag(content: str) -> str:
+              for line in content.splitlines():
+                  if line.startswith("  tag:"):
+                      return line.split(":", 1)[1].strip().strip("\"'")
+              return ""
+
+          values_file = "charts/sample-app-rollout/values-prod.yaml"
+          current = extract_tag(Path(values_file).read_text(encoding="utf-8"))
+          expected = "${{ inputs.expected_tag }}" or current
+
+          prev_proc = subprocess.run(
+              ["git", "show", f"HEAD~1:{values_file}"],
+              check=False,
+              text=True,
+              capture_output=True,
+          )
+          previous = extract_tag(prev_proc.stdout) if prev_proc.returncode == 0 else ""
+
+          commit_msg = subprocess.run(
+              ["git", "log", "-1", "--pretty=%s"],
+              check=True,
+              text=True,
+              capture_output=True,
+          ).stdout.strip()
+          is_rollback = str(commit_msg.startswith("chore(gitops): rollback")).lower()
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"expected_tag={expected}\n")
+              out.write(f"previous_tag={previous}\n")
+              out.write(f"is_rollback={is_rollback}\n")
+          print(f"expected={expected} previous={previous} is_rollback={is_rollback}")
+          PY
+
+      - name: Validate production AKS secrets
+        env:
+          AZURE_PROD_SUBSCRIPTION_ID: ${{ secrets.AZURE_PROD_SUBSCRIPTION_ID }}
+          AKS_PROD_RESOURCE_GROUP: ${{ secrets.AKS_PROD_RESOURCE_GROUP }}
+          AKS_PROD_CLUSTER_NAME: ${{ secrets.AKS_PROD_CLUSTER_NAME }}
+        run: |
+          for var in AZURE_PROD_SUBSCRIPTION_ID AKS_PROD_RESOURCE_GROUP AKS_PROD_CLUSTER_NAME; do
+            if [ -z "${!var}" ]; then
+              echo "::error::Missing required GitHub secret: $var"
+              exit 1
+            fi
+          done
+
+      - name: Azure login for Argo CD sync check
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_STAGING_SUBSCRIPTION_ID }}
+          enable-AzPSSession: false
+
+      - name: Wait for Argo CD to sync production app
+        run: |
+          az aks get-credentials \
+            --subscription "${{ secrets.AZURE_STAGING_SUBSCRIPTION_ID }}" \
+            --resource-group "${{ secrets.AKS_STAGING_RESOURCE_GROUP }}" \
+            --name "${{ secrets.AKS_STAGING_CLUSTER_NAME }}" \
+            --overwrite-existing
+
+          if kubectl get application.argoproj.io/sample-app-production -n argocd >/dev/null 2>&1; then
+            kubectl annotate application.argoproj.io/sample-app-production \
+              --namespace argocd \
+              argocd.argoproj.io/refresh=hard \
+              --overwrite || true
+
+            for attempt in $(seq 1 30); do
+              sync_status=$(kubectl get application.argoproj.io/sample-app-production \
+                -n argocd -o jsonpath='{.status.sync.status}' 2>/dev/null || true)
+              sync_rev=$(kubectl get application.argoproj.io/sample-app-production \
+                -n argocd -o jsonpath='{.status.sync.revision}' 2>/dev/null || true)
+              echo "Argo CD sample-app-production sync=$sync_status rev=$sync_rev ($attempt/30)"
+              if [ "$sync_status" = "Synced" ] && [ "$sync_rev" = "${GITHUB_SHA}" ]; then
+                exit 0
+              fi
+              sleep 10
+            done
+          fi
+
+          echo "Proceeding to monitor production cluster directly"
+
+      - name: Azure login for production cluster
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_PROD_SUBSCRIPTION_ID }}
+          enable-AzPSSession: false
+
+      - name: Configure production cluster access
+        run: |
+          az aks get-credentials \
+            --subscription "${{ secrets.AZURE_PROD_SUBSCRIPTION_ID }}" \
+            --resource-group "${{ secrets.AKS_PROD_RESOURCE_GROUP }}" \
+            --name "${{ secrets.AKS_PROD_CLUSTER_NAME }}" \
+            --overwrite-existing
+
+      - name: Monitor Argo Rollout and Prometheus analysis
+        run: >-
+          python3 .github/scripts/monitor_rollout.py
+          --namespace "${{ env.PROD_NAMESPACE }}"
+          --rollout "${{ env.ROLLOUT_NAME }}"
+          --expected-tag "${{ steps.tags.outputs.expected_tag }}"
+          --timeout-seconds 900
+          --poll-interval 15
+
+      - name: Verify production HTTP endpoints
+        run: |
+          kubectl port-forward \
+            --namespace "${{ env.PROD_NAMESPACE }}" \
+            "service/${{ env.ROLLOUT_NAME }}" \
+            18080:80 &
+          port_forward_pid=$!
+          trap 'kill "$port_forward_pid" 2>/dev/null || true' EXIT
+
+          curl --fail --retry 30 --retry-delay 2 --retry-all-errors \
+            http://127.0.0.1:18080/healthz \
+            --output /tmp/prod-health.json
+
+          python3 - <<'PY'
+          import json
+          import urllib.request
+
+          def get_json(path):
+              with urllib.request.urlopen(f"http://127.0.0.1:18080{path}", timeout=10) as response:
+                  assert response.status == 200
+                  return json.load(response)
+
+          assert get_json("/healthz") == {"status": "ok"}
+          root = get_json("/")
+          assert "message" in root and "hostname" in root
+          info = get_json("/info")
+          assert info["greeting"] == "Hello from the production sample app!", info
+          assert info["port"] == 8080, info
+          print("Production endpoint verification passed")
+          PY
+
+      - name: Abort rollout and rollback GitOps on failure
+        if: failure() && steps.tags.outputs.is_rollback != 'true'
+        run: |
+          if kubectl get rollout "${{ env.ROLLOUT_NAME }}" -n "${{ env.PROD_NAMESPACE }}" >/dev/null 2>&1; then
+            kubectl patch rollout "${{ env.ROLLOUT_NAME }}" \
+              --namespace "${{ env.PROD_NAMESPACE }}" \
+              --subresource=status \
+              --type=merge \
+              -p '{"status":{"abort":true}}' || true
+          fi
+
+          prev_tag="${{ steps.tags.outputs.previous_tag }}"
+          expected_tag="${{ steps.tags.outputs.expected_tag }}"
+          if [ -n "$prev_tag" ] && [ "$prev_tag" != "$expected_tag" ]; then
+            python3 .github/scripts/gitops_pr.py \
+              --values-file charts/sample-app-rollout/values-prod.yaml \
+              --repository "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}" \
+              --tag "$prev_tag" \
+              --branch "gitops/prod-rollback-${GITHUB_SHA::7}-${GITHUB_RUN_ATTEMPT}" \
+              --commit-message "chore(gitops): rollback production to ${prev_tag}" \
+              --pr-title "Rollback production deployment to ${prev_tag}" \
+              --pr-body "Automated production GitOps rollback after canary/monitoring failure for ${expected_tag}." \
+              --auto-merge
+          else
+            echo "No distinct previous image tag to revert in values-prod.yaml"
+          fi
