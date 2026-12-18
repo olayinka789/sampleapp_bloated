@@ -24,6 +24,17 @@ spec:
         nginx:
           stableIngress: {{ include "sample-app.fullname" . }}
       {{- end }}
+      {{- if .Values.rollout.analysis.enabled }}
+      analysis:
+        templates:
+          - templateName: {{ include "sample-app.fullname" . }}-canary-health
+        startingStep: {{ .Values.rollout.analysis.startingStep }}
+        args:
+          - name: namespace
+            value: {{ .Release.Namespace | quote }}
+          - name: ingress
+            value: {{ include "sample-app.fullname" . | quote }}
+      {{- end }}
       steps:
         {{- toYaml .Values.rollout.steps | nindent 8 }}
   template:
