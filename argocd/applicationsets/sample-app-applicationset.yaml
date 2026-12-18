@@ -8,7 +8,7 @@ spec:
     - list:
         elements:
           - environment: staging
-            clusterName: stag-aks
+            clusterName: in-cluster
             namespace: sample-app-staging
             valuesFile: values-staging.yaml
           - environment: production
